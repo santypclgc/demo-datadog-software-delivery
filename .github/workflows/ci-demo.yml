@@ -1,0 +1,57 @@
+name: CI Demo - Procesamiento de Pedidos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validacion:
+    name: Validacion de codigo
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validar sintaxis
+        run: python -m py_compile app.py test_app.py
+
+  pruebas:
+    name: Pruebas automatizadas
+    needs: validacion
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ejecutar pruebas unitarias
+        run: python -m unittest discover -v
+
+  despliegue:
+    name: Simulacion de despliegue
+    needs: pruebas
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Simular despliegue
+        run: |
+          echo "Iniciando despliegue..."
+          sleep 10
+          echo "Despliegue completado correctamente"
