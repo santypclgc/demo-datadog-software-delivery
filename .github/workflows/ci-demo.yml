@@ -29,6 +29,15 @@ on:
         default: false
         type: boolean
 
+      version_datadog:
+        description: "Version del SDK Datadog"
+        required: true
+        default: "4.17.3"
+        type: choice
+        options:
+          - "4.17.3"
+          - "4.15.2"
+
 permissions:
   contents: read
 
@@ -36,6 +45,7 @@ env:
   ESCENARIO: ${{ inputs.escenario || 'normal' }}
   DD_ENV: ci
   DD_SERVICE: demo-procesamiento-pedidos
+  VERSION_DATADOG: ${{ inputs.version_datadog || '4.17.3' }}
 
 jobs:
 
@@ -54,9 +64,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Mostrar escenario seleccionado
+      - name: Mostrar configuracion
         run: |
           echo "Escenario: $ESCENARIO"
+          echo "Version Datadog: $VERSION_DATADOG"
 
       - name: Validar sintaxis
         run: |
@@ -90,7 +101,7 @@ jobs:
       - name: Instalar Datadog manualmente
         if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
         run: |
-          python -m pip install ddtrace==4.17.3
+          python -m pip install "ddtrace==$VERSION_DATADOG"
 
       - name: Introducir error controlado
         if: ${{ env.ESCENARIO == 'error' }}
@@ -108,19 +119,39 @@ jobs:
           DD_SITE: datadoghq.com
           DD_CIVISIBILITY_AGENTLESS_ENABLED: "true"
           DD_CIVISIBILITY_ITR_ENABLED: "true"
+          DD_CIVISIBILITY_LOG_LEVEL: debug
           DD_TEST_DEBUG: "true"
 
         run: |
           echo "===== VERSIONES INSTALADAS ====="
           python -m pip show pytest ddtrace coverage
 
-          echo "===== INFORMACION GIT ====="
-          git rev-parse HEAD
+          echo "===== VALIDACION DE METADATOS GIT ====="
+
+          SHA_LOCAL=$(git rev-parse HEAD)
+
+          echo "SHA local: $SHA_LOCAL"
+          echo "SHA GitHub: $GITHUB_SHA"
+          echo "Rama GitHub: $GITHUB_REF_NAME"
+
+          if [ "$SHA_LOCAL" != "$GITHUB_SHA" ]; then
+            echo "ERROR: El SHA local no coincide con GitHub"
+            exit 1
+          fi
+
+          echo "SHA local y GitHub coinciden"
+
+          export DD_GIT_COMMIT_SHA="$SHA_LOCAL"
+          export DD_GIT_BRANCH="$GITHUB_REF_NAME"
+          export DD_GIT_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          echo "DD_GIT_COMMIT_SHA=$DD_GIT_COMMIT_SHA"
+          echo "DD_GIT_BRANCH=$DD_GIT_BRANCH"
+          echo "DD_GIT_REPOSITORY_URL=$DD_GIT_REPOSITORY_URL"
+
+          echo "===== HISTORIAL GIT ====="
           git rev-parse --is-shallow-repository
           git log -5 --oneline
-
-          echo "===== ARCHIVOS MODIFICADOS ====="
-          git diff --name-only HEAD^ HEAD
 
           echo "===== EJECUCION INSTRUMENTADA ====="
 
@@ -138,115 +169,91 @@ jobs:
 
           set -e
 
+          echo "===== RESULTADOS DE PYTEST ====="
+
           python - <<'PY'
           import os
           import re
-          import importlib.util
-          from pathlib import Path
 
-          print("===== METRICAS DE TEST IMPACT ANALYSIS =====")
+          metrics = (
+              "git.commit_sha_match",
+              "git.commit_sha_discrepancy",
+              "itr_skippable_tests.request",
+              "itr_skippable_tests.response_tests",
+              "itr_skippable_tests.response_bytes",
+              "itr_skipped",
+              "itr_unskippable",
+              "itr.skipped",
+              "itr.unskippable",
+              "code_coverage.files",
+              "code_coverage.is_empty"
+          )
 
           with open(os.environ["LOG"], errors="replace") as log:
               for line in log:
 
+                  result = re.match(
+                      r"^(test_[\w./:\[\]-]+)\s+"
+                      r"(PASSED|FAILED|SKIPPED|ERROR|RERUN)\b",
+                      line
+                  )
+
+                  if result:
+                      print(
+                          result.group(1),
+                          result.group(2)
+                      )
+
                   summary = re.search(
-                      r"=+\s+(\d+ passed(?:, \d+ skipped)?"
-                      r" in [\d.]+s)\s+=+",
+                      r"=+\s+((?:\d+\s+"
+                      r"(?:passed|failed|skipped|error|errors|warnings)"
+                      r"(?:,\s*)?)+\s+in\s+[\d.]+s)\s+=+",
                       line
                   )
 
                   if summary:
-                      print("Resultado de pytest:", summary.group(1))
-
-                  match = re.search(
-                      r"\b(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+"
-                      r"(ddtrace[\w.]*):([\w.]+):(\d+)\s*(.*)",
-                      line
-                  )
-
-                  if not match:
-                      continue
-
-                  level, module, filename, number, body = match.groups()
-
-                  if filename not in (
-                      "telemetry.py",
-                      "writer.py",
-                      "session_manager.py",
-                      "coverage.py"
-                  ):
-                      continue
-
-                  if not re.search(
-                      r"itr|skippable|skipping|coverage|git|upload|response|error",
-                      body,
-                      re.I
-                  ):
-                      continue
+                      print("RESUMEN:", summary.group(1))
 
                   if re.search(
-                      r"authorization|api.?key|token|headers|password|payload",
-                      body,
+                      r"authorization|api.?key|token|password|headers|payload",
+                      line,
                       re.I
                   ):
                       continue
 
-                  metrics = re.findall(
-                      r"\b(?:itr|code_coverage|coverage|git|upload|response)"
-                      r"(?:[._][a-z][a-z0-9_]*){1,8}",
-                      body.lower()
-                  )
+                  for metric in metrics:
 
-                  values = re.findall(
-                      r"(?<![\w.])\d{1,8}(?:\.\d{1,6})?(?![\w.])",
-                      body
-                  )
+                      if metric not in line:
+                          continue
 
-                  states = re.findall(
-                      r"\b(?:true|false|success|failed|error|timeout|"
-                      r"skippable|coverage|upload|skipping|response)\b",
-                      body.lower()
-                  )
+                      pattern = (
+                          re.escape(metric)
+                          + r"['\"]?\s*[,=:]?\s*"
+                          + r"(\d+(?:\.\d+)?)"
+                      )
 
-                  print(
-                      f"{level} {module}:{number} "
-                      f"metricas={metrics} "
-                      f"valores={values} "
-                      f"estados={states}"
-                  )
+                      value = re.search(pattern, line)
 
-          print("===== CODIGO DEL SDK INSTALADO =====")
+                      if value:
+                          print(
+                              "METRICA:",
+                              metric,
+                              "=",
+                              value.group(1)
+                          )
 
-          spec = importlib.util.find_spec("ddtrace")
-          root = Path(spec.origin).parent / "testing" / "internal"
+                      if metric == "git.commit_sha_match":
+                          states = re.findall(
+                              r"\b(?:true|false)\b",
+                              line,
+                              re.I
+                          )
 
-          locations = {
-              "telemetry.py": [94, 100],
-              "session_manager.py": [990],
-              "writer.py": [176, 190, 222, 237, 261],
-              "tracer_api/coverage.py": [122]
-          }
-
-          for filename, positions in locations.items():
-
-              path = root / filename
-
-              if not path.is_file():
-                  print(f"Archivo no encontrado: {filename}")
-                  continue
-
-              source = path.read_text().splitlines()
-
-              for position in positions:
-
-                  print(f"--- {filename}:{position} ---")
-
-                  start = max(0, position - 3)
-                  end = min(len(source), position + 2)
-
-                  for index in range(start, end):
-                      print(f"{index + 1}: {source[index]}")
-
+                          if states:
+                              print(
+                                  "SHA MATCH:",
+                                  ", ".join(states)
+                              )
           PY
 
           echo "===== RESULTADO FINAL ====="
