@@ -67,7 +67,7 @@ jobs:
       - name: Mostrar configuracion
         run: |
           echo "Escenario: $ESCENARIO"
-          echo "Version Datadog: $VERSION_DATADOG"
+          echo "Datadog: $VERSION_DATADOG"
 
       - name: Validar sintaxis
         run: |
@@ -103,98 +103,12 @@ jobs:
         run: |
           python -m pip install "ddtrace==$VERSION_DATADOG"
 
-      - name: Inspeccionar logica interna del SDK
-        if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
-        run: |
-          python - <<'PY'
-          import re
-          import importlib.util
-          from pathlib import Path
-
-          spec = importlib.util.find_spec("ddtrace")
-          root = Path(spec.origin).parent
-
-          patterns = {
-              "DISCREPANCIA GIT": re.compile(
-                  r"commit_sha_match|commit_sha_discrepancy",
-                  re.I
-              ),
-              "SELECCION DE TESTS": re.compile(
-                  r"def \w*skippable|"
-                  r"def \w*should_skip|"
-                  r"def \w*itr_skip|"
-                  r"is_test_skippable\(|"
-                  r"is_itr_skippable\(|"
-                  r"test_skipping_enabled",
-                  re.I
-              )
-          }
-
-          directories = [
-              root / "testing",
-              root / "internal" / "ci_visibility",
-              root / "contrib" / "internal" / "pytest",
-              root / "contrib" / "pytest"
-          ]
-
-          inspected = set()
-
-          for directory in directories:
-
-              if not directory.exists():
-                  continue
-
-              for path in sorted(directory.rglob("*.py")):
-
-                  if path in inspected:
-                      continue
-
-                  inspected.add(path)
-
-                  try:
-                      lines = path.read_text(
-                          errors="replace"
-                      ).splitlines()
-                  except OSError:
-                      continue
-
-                  for category, pattern in patterns.items():
-
-                      matches = [
-                          i for i, line in enumerate(lines)
-                          if pattern.search(line)
-                      ]
-
-                      if not matches:
-                          continue
-
-                      selected = set()
-
-                      for i in matches:
-                          selected.update(
-                              range(
-                                  max(0, i - 3),
-                                  min(len(lines), i + 6)
-                              )
-                          )
-
-                      print(
-                          f"\n===== {category} "
-                          f"{path.relative_to(root)} ====="
-                      )
-
-                      for i in sorted(selected)[:100]:
-                          print(f"{i + 1}: {lines[i]}")
-
-          print("\nArchivos inspeccionados:", len(inspected))
-          PY
-
       - name: Introducir error controlado
         if: ${{ env.ESCENARIO == 'error' }}
         run: |
           cat > test_error_controlado.py <<'PY'
           def test_error_controlado():
-              assert 100 == 999, "Error controlado de procesamiento de pedidos"
+              assert 100 == 999, "Error controlado"
           PY
 
       - name: Ejecutar pruebas con Datadog
@@ -205,8 +119,8 @@ jobs:
           DD_SITE: datadoghq.com
           DD_CIVISIBILITY_AGENTLESS_ENABLED: "true"
           DD_CIVISIBILITY_ITR_ENABLED: "true"
-          DD_CIVISIBILITY_LOG_LEVEL: debug
           DD_TEST_DEBUG: "true"
+          DD_CIVISIBILITY_LOG_LEVEL: debug
 
         run: |
           echo "===== VERSIONES INSTALADAS ====="
@@ -228,45 +142,239 @@ jobs:
           export DD_GIT_BRANCH="$GITHUB_REF_NAME"
           export DD_GIT_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
 
-          echo "DD_GIT_COMMIT_SHA=$DD_GIT_COMMIT_SHA"
-          echo "DD_GIT_BRANCH=$DD_GIT_BRANCH"
-          echo "DD_GIT_REPOSITORY_URL=$DD_GIT_REPOSITORY_URL"
+          echo "Rama Datadog: $DD_GIT_BRANCH"
+          echo "Repositorio Datadog: $DD_GIT_REPOSITORY_URL"
+
+          umask 077
+
+          LOG=$(mktemp "$RUNNER_TEMP/dd-test-XXXXXX")
+          DIAG=$(mktemp "$RUNNER_TEMP/dd-diag-XXXXXX")
+          SCRIPT=$(mktemp "$RUNNER_TEMP/dd-script-XXXXXX.py")
+
+          export LOG DIAG
+
+          trap 'rm -f "$LOG" "$DIAG" "$SCRIPT"' EXIT
+
+          cat > "$SCRIPT" <<'PY'
+          import os
+          import sys
+          import re
+          import json
+          import inspect
+          import hashlib
+          import atexit
+
+          sys.argv = ["pytest", "-v", "--ddtrace"]
+          sys.path.insert(0, os.getcwd())
+
+          import pytest
+
+          from ddtrace.testing.internal import session_manager
+
+          calls = 0
+          candidates_logged = False
+
+          def emit(event):
+              with open(
+                  os.environ["DIAG"],
+                  "a",
+                  encoding="utf-8"
+              ) as output:
+                  output.write(
+                      json.dumps(event, ensure_ascii=False)
+                      + "\n"
+                  )
+
+          def fingerprint(value):
+              return hashlib.sha256(
+                  repr(value).encode("utf-8")
+              ).hexdigest()[:16]
+
+          def describe(value, depth=0):
+
+              if depth > 5:
+                  return {"type": type(value).__name__}
+
+              if value is None:
+                  return None
+
+              if isinstance(value, str):
+
+                  if (
+                      len(value) <= 160
+                      and re.fullmatch(
+                          r"[A-Za-z0-9_./:\\\[\]-]*",
+                          value
+                      )
+                  ):
+                      return value
+
+                  return {
+                      "masked": True,
+                      "fingerprint": fingerprint(value)
+                  }
+
+              if isinstance(value, (int, bool)):
+                  return value
+
+              result = {
+                  "type": type(value).__name__,
+                  "fingerprint": fingerprint(value)
+              }
+
+              fields = (
+                  "module",
+                  "suite",
+                  "name",
+                  "path",
+                  "bundle",
+                  "module_name",
+                  "suite_name",
+                  "test_name",
+                  "parameters"
+              )
+
+              for field in fields:
+
+                  if not hasattr(value, field):
+                      continue
+
+                  attr = getattr(value, field)
+
+                  if callable(attr):
+                      continue
+
+                  if field == "parameters":
+
+                      result[field] = (
+                          None if attr is None
+                          else fingerprint(attr)
+                      )
+
+                  else:
+                      result[field] = describe(
+                          attr,
+                          depth + 1
+                      )
+
+              return result
+
+          def make_observer(original):
+
+              def observed(self, test_ref, *args, **kwargs):
+
+                  global calls
+                  global candidates_logged
+
+                  decision = original(
+                      self,
+                      test_ref,
+                      *args,
+                      **kwargs
+                  )
+
+                  calls += 1
+
+                  try:
+
+                      candidates = self.skippable_items
+
+                      if not candidates_logged:
+
+                          emit({
+                              "event": "DATADOG_CANDIDATES",
+                              "count": len(candidates)
+                          })
+
+                          for candidate in sorted(
+                              candidates,
+                              key=fingerprint
+                          )[:100]:
+
+                              emit({
+                                  "event": "CANDIDATE",
+                                  "identity": describe(candidate)
+                              })
+
+                          candidates_logged = True
+
+                      emit({
+                          "event": "LOCAL_TEST",
+                          "identity": describe(test_ref),
+                          "exact_match": test_ref in candidates,
+                          "suite_match": test_ref.suite in candidates,
+                          "decision": bool(decision)
+                      })
+
+                  except Exception as error:
+
+                      emit({
+                          "event": "DIAGNOSTIC_ERROR",
+                          "type": type(error).__name__
+                      })
+
+                  return decision
+
+              return observed
+
+          installed = False
+
+          for name, cls in inspect.getmembers(
+              session_manager,
+              inspect.isclass
+          ):
+
+              if cls.__module__ != session_manager.__name__:
+                  continue
+
+              if "is_skippable_test" not in cls.__dict__:
+                  continue
+
+              original = cls.is_skippable_test
+
+              cls.is_skippable_test = make_observer(original)
+
+              emit({
+                  "event": "OBSERVER_INSTALLED",
+                  "class": cls.__name__
+              })
+
+              installed = True
+
+          if not installed:
+              emit({"event": "OBSERVER_NOT_FOUND"})
+
+          @atexit.register
+          def final_report():
+              emit({
+                  "event": "OBSERVATION_SUMMARY",
+                  "calls": calls
+              })
+
+          result = pytest.main(["-v", "--ddtrace"])
+
+          raise SystemExit(result)
+          PY
 
           echo "===== EJECUCION INSTRUMENTADA ====="
 
           set +e
-          umask 077
 
-          LOG=$(mktemp "$RUNNER_TEMP/dd-test-XXXXXX")
-          export LOG
-
-          trap 'rm -f "$LOG"' EXIT
-
-          pytest -v --ddtrace > "$LOG" 2>&1
+          python "$SCRIPT" > "$LOG" 2>&1
 
           RESULTADO=$?
 
           set -e
+
+          echo "===== COMPARACION DE IDENTIDADES ====="
+
+          cat "$DIAG"
 
           echo "===== RESULTADOS DE PYTEST ====="
 
           python - <<'PY'
           import os
           import re
-
-          metrics = (
-              "git.commit_sha_match",
-              "git.commit_sha_discrepancy",
-              "itr_skippable_tests.request",
-              "itr_skippable_tests.response_tests",
-              "itr_skippable_tests.response_bytes",
-              "itr_skipped",
-              "itr_unskippable",
-              "itr.skipped",
-              "itr.unskippable",
-              "code_coverage.files",
-              "code_coverage.is_empty"
-          )
 
           with open(os.environ["LOG"], errors="replace") as log:
               for line in log:
@@ -278,7 +386,10 @@ jobs:
                   )
 
                   if result:
-                      print(result.group(1), result.group(2))
+                      print(
+                          result.group(1),
+                          result.group(2)
+                      )
 
                   summary = re.search(
                       r"=+\s+((?:\d+\s+"
@@ -290,47 +401,17 @@ jobs:
                   if summary:
                       print("RESUMEN:", summary.group(1))
 
-                  if re.search(
-                      r"authorization|api.?key|token|password|headers|payload",
-                      line,
-                      re.I
-                  ):
-                      continue
+                  metric = re.search(
+                      r"itr_skippable_tests.response_tests"
+                      r"['\"]?\s*[,=:]?\s*(\d+)",
+                      line
+                  )
 
-                  for metric in metrics:
-
-                      if metric not in line:
-                          continue
-
-                      pattern = (
-                          re.escape(metric)
-                          + r"['\"]?\s*[,=:]?\s*"
-                          + r"(\d+(?:\.\d+)?)"
+                  if metric:
+                      print(
+                          "Candidatas Datadog:",
+                          metric.group(1)
                       )
-
-                      value = re.search(pattern, line)
-
-                      if value:
-                          print(
-                              "METRICA:",
-                              metric,
-                              "=",
-                              value.group(1)
-                          )
-
-                      if metric == "git.commit_sha_match":
-
-                          states = re.findall(
-                              r"\b(?:true|false)\b",
-                              line,
-                              re.I
-                          )
-
-                          if states:
-                              print(
-                                  "SHA MATCH:",
-                                  ", ".join(states)
-                              )
           PY
 
           echo "===== RESULTADO FINAL ====="
@@ -351,10 +432,9 @@ jobs:
     steps:
       - name: Simular despliegue
         run: |
-          echo "Iniciando despliegue de la aplicacion"
+          echo "Iniciando despliegue"
 
           if [ "$ESCENARIO" = "lento" ]; then
-            echo "Simulando despliegue lento"
             sleep 60
           else
             sleep 10
