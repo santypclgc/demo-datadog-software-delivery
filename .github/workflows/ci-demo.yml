@@ -1,18 +1,21 @@
+
 name: CI Demo - Procesamiento de Pedidos
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
 
   pull_request:
-    branches: [main]
+    branches:
+      - main
 
   workflow_dispatch:
     inputs:
       escenario:
-        description: 'Seleccionar escenario de demostracion'
+        description: "Seleccionar escenario de demostracion"
         required: true
-        default: 'normal'
+        default: normal
         type: choice
         options:
           - normal
@@ -21,8 +24,8 @@ on:
           - intermitente
 
       datadog_tests:
-        description: 'Enviar pruebas individuales a Datadog'
-        required: true
+        description: "Habilitar Datadog Test Optimization"
+        required: false
         default: false
         type: boolean
 
@@ -31,42 +34,14 @@ permissions:
 
 env:
   ESCENARIO: ${{ inputs.escenario || 'normal' }}
+  DD_ENV: ci
+  DD_SERVICE: demo-procesamiento-pedidos
 
 jobs:
+
   validacion:
     name: Validacion de codigo
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Descargar codigo
-        uses: actions/checkout@v4
-
-      - name: Configurar Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Mostrar escenario seleccionado
-        run: echo "Escenario seleccionado - $ESCENARIO"
-
-      - name: Validar sintaxis
-        run: |
-          python -m py_compile \
-            app.py \
-            clientes.py \
-            test_app.py \
-            test_clientes.py \
-            test_flaky_demo.py
-
-  pruebas:
-    name: Pruebas automatizadas
-    needs: validacion
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    env:
-      DD_ENV: ci
 
     steps:
       - name: Descargar codigo
@@ -77,82 +52,92 @@ jobs:
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
+
+      - name: Mostrar escenario seleccionado
+        run: |
+          echo "Escenario: $ESCENARIO"
+
+      - name: Validar sintaxis
+        run: |
+          python -m py_compile app.py
+          python -m py_compile clientes.py
+          python -m py_compile test_app.py
+          python -m py_compile test_clientes.py
+          python -m py_compile test_flaky_demo.py
+
+  pruebas:
+    name: Pruebas automatizadas
+    runs-on: ubuntu-latest
+    needs: validacion
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Instalar dependencias
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "pytest>=7.2,<9" coverage
+          python -m pip install pytest==8.4.2
+          python -m pip install "coverage>=5.5"
 
-      - name: Configurar Datadog Test Optimization
+      - name: Instalar Datadog manualmente
         if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
-        uses: datadog/test-visibility-github-action@v2
-        with:
-          languages: python
-          api_key: ${{ secrets.DD_API_KEY }}
-          site: datadoghq.com
-          service: demo-procesamiento-pedidos
+        run: |
+          python -m pip install ddtrace==4.17.3
 
       - name: Introducir error controlado
-        if: ${{ inputs.escenario == 'error' }}
+        if: ${{ env.ESCENARIO == 'error' }}
         run: |
-          echo "Introduciendo un error intencional..."
-
-          python - <<'PY'
-          from pathlib import Path
-
-          archivo = Path("test_app.py")
-          contenido = archivo.read_text()
-
-          contenido = contenido.replace(
-              "calcular_total(5, 20), 100",
-              "calcular_total(5, 20), 999"
-          )
-
-          archivo.write_text(contenido)
+          cat > test_error_controlado.py <<'PY'
+          def test_error_controlado():
+              assert 100 == 999, "Error controlado de procesamiento de pedidos"
           PY
 
-      - name: Ejecutar pruebas unitarias
-        shell: bash
+      - name: Ejecutar pruebas con Datadog
+        if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
         env:
-          DD_CIVISIBILITY_LOG_LEVEL: debug
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_SITE: datadoghq.com
+          DD_CIVISIBILITY_AGENTLESS_ENABLED: "true"
+          DD_CIVISIBILITY_ITR_ENABLED: "true"
         run: |
-          set +e
+          echo "===== VERSIONES INSTALADAS ====="
+          python -m pip show pytest ddtrace coverage
 
-          pytest -v > "$RUNNER_TEMP/dd-pytest.log" 2>&1
-          RESULTADO=$?
+          echo "===== HISTORIAL GIT ====="
+          git rev-parse --is-shallow-repository
+          git log -5 --oneline
 
-          echo "===== DIAGNOSTICO DATADOG ====="
+          echo "===== EJECUCION DE PRUEBAS CON DATADOG ====="
+          pytest -v --ddtrace
 
-          grep -Ei 'skippable|test impact analysis|coverage collection|coverage.*upload|git.*upload|git.*metadata|skipped|passed|warning|error' \
-            "$RUNNER_TEMP/dd-pytest.log" \
-            | grep -Eiv 'authorization|api.?key|token|headers|payload|request body|response body' \
-            | head -n 100 || true
-
-          echo "===== RESULTADO FINAL ====="
-          echo "Codigo de salida de pytest: $RESULTADO"
-
-          rm -f "$RUNNER_TEMP/dd-pytest.log"
-
-          exit "$RESULTADO"
+      - name: Ejecutar pruebas sin Datadog
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests) }}
+        run: |
+          pytest -v
 
   despliegue:
     name: Simulacion de despliegue
-    needs: pruebas
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    needs: pruebas
 
     steps:
       - name: Simular despliegue
         run: |
-          echo "Iniciando despliegue..."
+          echo "Iniciando despliegue de la aplicacion"
 
           if [ "$ESCENARIO" = "lento" ]; then
-            echo "Simulando despliegue lento..."
+            echo "Simulando despliegue lento"
             sleep 60
           else
-            echo "Ejecutando despliegue normal..."
             sleep 10
           fi
 
-          echo "Despliegue completado correctamente"
+          echo "Despliegue finalizado correctamente"
