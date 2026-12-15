@@ -192,4 +192,4 @@ jobs:
             sleep 10
           fi
 
-          echo "Despliegue simulado correctamente"
+          echo "Despliegue simulado correctamente "
