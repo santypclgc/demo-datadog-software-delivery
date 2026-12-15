@@ -19,6 +19,12 @@ on:
           - error
           - lento
 
+      datadog_tests:
+        description: 'Enviar pruebas individuales a Datadog'
+        required: true
+        default: false
+        type: boolean
+
 permissions:
   contents: read
 
@@ -50,35 +56,58 @@ jobs:
     name: Pruebas automatizadas
     needs: validacion
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+
+    env:
+      DD_ENV: ci
 
     steps:
       - name: Descargar codigo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pytest>=7.2,<9" coverage
+
+      - name: Configurar Datadog Test Optimization
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.datadog_tests }}
+        uses: datadog/test-visibility-github-action@v2
+        with:
+          languages: python
+          api_key: ${{ secrets.DD_API_KEY }}
+          site: datadoghq.com
+          service: demo-procesamiento-pedidos
+
       - name: Introducir error controlado
         if: ${{ inputs.escenario == 'error' }}
         run: |
           echo "Introduciendo un error intencional..."
+
           python - <<'PY'
           from pathlib import Path
 
           archivo = Path("test_app.py")
           contenido = archivo.read_text()
+
           contenido = contenido.replace(
               "calcular_total(5, 20), 100",
               "calcular_total(5, 20), 999"
           )
+
           archivo.write_text(contenido)
           PY
 
       - name: Ejecutar pruebas unitarias
-        run: python -m unittest discover -v
+        shell: bash
+        run: pytest -v
 
   despliegue:
     name: Simulacion de despliegue
