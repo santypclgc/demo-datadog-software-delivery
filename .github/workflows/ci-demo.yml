@@ -3,17 +3,33 @@ name: CI Demo - Procesamiento de Pedidos
 on:
   push:
     branches: [main]
+
   pull_request:
     branches: [main]
+
   workflow_dispatch:
+    inputs:
+      escenario:
+        description: 'Seleccionar escenario de demostracion'
+        required: true
+        default: 'normal'
+        type: choice
+        options:
+          - normal
+          - error
+          - lento
 
 permissions:
   contents: read
+
+env:
+  ESCENARIO: ${{ inputs.escenario || 'normal' }}
 
 jobs:
   validacion:
     name: Validacion de codigo
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Descargar codigo
@@ -23,6 +39,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Mostrar escenario seleccionado
+        run: echo "Escenario seleccionado - $ESCENARIO"
 
       - name: Validar sintaxis
         run: python -m py_compile app.py test_app.py
@@ -31,6 +50,7 @@ jobs:
     name: Pruebas automatizadas
     needs: validacion
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Descargar codigo
@@ -41,6 +61,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Introducir error controlado
+        if: ${{ inputs.escenario == 'error' }}
+        run: |
+          echo "Introduciendo un error intencional..."
+          python - <<'PY'
+          from pathlib import Path
+
+          archivo = Path("test_app.py")
+          contenido = archivo.read_text()
+          contenido = contenido.replace(
+              "calcular_total(5, 20), 100",
+              "calcular_total(5, 20), 999"
+          )
+          archivo.write_text(contenido)
+          PY
+
       - name: Ejecutar pruebas unitarias
         run: python -m unittest discover -v
 
@@ -48,10 +84,19 @@ jobs:
     name: Simulacion de despliegue
     needs: pruebas
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Simular despliegue
         run: |
           echo "Iniciando despliegue..."
-          sleep 10
+
+          if [ "$ESCENARIO" = "lento" ]; then
+            echo "Simulando despliegue lento..."
+            sleep 60
+          else
+            echo "Ejecutando despliegue normal..."
+            sleep 10
+          fi
+
           echo "Despliegue completado correctamente"
