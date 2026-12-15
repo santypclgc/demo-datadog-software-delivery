@@ -102,6 +102,7 @@ jobs:
 
       - name: Ejecutar pruebas con Datadog
         if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
+
         env:
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
           DD_SITE: datadoghq.com
@@ -137,57 +138,16 @@ jobs:
 
           set -e
 
-          echo "===== DIAGNOSTICO SEGURO DATADOG ====="
-
           python - <<'PY'
           import os
           import re
-          from collections import Counter
+          import importlib.util
+          from pathlib import Path
 
-          keywords = (
-              r"skippable|skipping|coverage|itr|"
-              r"git metadata|git upload|packfile|"
-              r"timeout|failed|error|warning|"
-              r"correlation|upload|response"
-          )
-
-          events = Counter()
+          print("===== METRICAS DE TEST IMPACT ANALYSIS =====")
 
           with open(os.environ["LOG"], errors="replace") as log:
               for line in log:
-
-                  match = re.search(
-                      r"\b(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+"
-                      r"(ddtrace[\w.]*):([\w.]+):(\d+)",
-                      line
-                  )
-
-                  if match:
-                      level, module, filename, number = match.groups()
-
-                      terms = re.findall(
-                          keywords,
-                          line,
-                          flags=re.IGNORECASE
-                      )
-
-                      if terms:
-
-                          labels = ", ".join(
-                              sorted(set(
-                                  term.lower() for term in terms
-                              ))
-                          )
-
-                          events[
-                              (
-                                  level,
-                                  module,
-                                  filename,
-                                  number,
-                                  labels
-                              )
-                          ] += 1
 
                   summary = re.search(
                       r"=+\s+(\d+ passed(?:, \d+ skipped)?"
@@ -196,21 +156,96 @@ jobs:
                   )
 
                   if summary:
-                      print("Resultado:", summary.group(1))
+                      print("Resultado de pytest:", summary.group(1))
 
-          for event, count in events.items():
+                  match = re.search(
+                      r"\b(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+"
+                      r"(ddtrace[\w.]*):([\w.]+):(\d+)\s*(.*)",
+                      line
+                  )
 
-              level, module, filename, number, labels = event
+                  if not match:
+                      continue
 
-              print(
-                  f"{level} {module}:{filename}:{number} "
-                  f"[{labels}] ocurrencias={count}"
-              )
+                  level, module, filename, number, body = match.groups()
 
-          print(
-              "Eventos de diagnostico:",
-              sum(events.values())
-          )
+                  if filename not in (
+                      "telemetry.py",
+                      "writer.py",
+                      "session_manager.py",
+                      "coverage.py"
+                  ):
+                      continue
+
+                  if not re.search(
+                      r"itr|skippable|skipping|coverage|git|upload|response|error",
+                      body,
+                      re.I
+                  ):
+                      continue
+
+                  if re.search(
+                      r"authorization|api.?key|token|headers|password|payload",
+                      body,
+                      re.I
+                  ):
+                      continue
+
+                  metrics = re.findall(
+                      r"\b(?:itr|code_coverage|coverage|git|upload|response)"
+                      r"(?:[._][a-z][a-z0-9_]*){1,8}",
+                      body.lower()
+                  )
+
+                  values = re.findall(
+                      r"(?<![\w.])\d{1,8}(?:\.\d{1,6})?(?![\w.])",
+                      body
+                  )
+
+                  states = re.findall(
+                      r"\b(?:true|false|success|failed|error|timeout|"
+                      r"skippable|coverage|upload|skipping|response)\b",
+                      body.lower()
+                  )
+
+                  print(
+                      f"{level} {module}:{number} "
+                      f"metricas={metrics} "
+                      f"valores={values} "
+                      f"estados={states}"
+                  )
+
+          print("===== CODIGO DEL SDK INSTALADO =====")
+
+          spec = importlib.util.find_spec("ddtrace")
+          root = Path(spec.origin).parent / "testing" / "internal"
+
+          locations = {
+              "telemetry.py": [94, 100],
+              "session_manager.py": [990],
+              "writer.py": [176, 190, 222, 237, 261],
+              "tracer_api/coverage.py": [122]
+          }
+
+          for filename, positions in locations.items():
+
+              path = root / filename
+
+              if not path.is_file():
+                  print(f"Archivo no encontrado: {filename}")
+                  continue
+
+              source = path.read_text().splitlines()
+
+              for position in positions:
+
+                  print(f"--- {filename}:{position} ---")
+
+                  start = max(0, position - 3)
+                  end = min(len(source), position + 2)
+
+                  for index in range(start, end):
+                      print(f"{index + 1}: {source[index]}")
 
           PY
 
