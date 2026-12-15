@@ -51,7 +51,13 @@ jobs:
         run: echo "Escenario seleccionado - $ESCENARIO"
 
       - name: Validar sintaxis
-        run: python -m py_compile app.py test_app.py
+        run: |
+          python -m py_compile \
+            app.py \
+            clientes.py \
+            test_app.py \
+            test_clientes.py \
+            test_flaky_demo.py
 
   pruebas:
     name: Pruebas automatizadas
@@ -108,7 +114,27 @@ jobs:
 
       - name: Ejecutar pruebas unitarias
         shell: bash
-        run: pytest -v
+        env:
+          DD_CIVISIBILITY_LOG_LEVEL: debug
+        run: |
+          set +e
+
+          pytest -v > "$RUNNER_TEMP/dd-pytest.log" 2>&1
+          RESULTADO=$?
+
+          echo "===== DIAGNOSTICO DATADOG ====="
+
+          grep -Ei 'skippable|test impact analysis|coverage collection|coverage.*upload|git.*upload|git.*metadata|skipped|passed|warning|error' \
+            "$RUNNER_TEMP/dd-pytest.log" \
+            | grep -Eiv 'authorization|api.?key|token|headers|payload|request body|response body' \
+            | head -n 100 || true
+
+          echo "===== RESULTADO FINAL ====="
+          echo "Codigo de salida de pytest: $RESULTADO"
+
+          rm -f "$RUNNER_TEMP/dd-pytest.log"
+
+          exit "$RESULTADO"
 
   despliegue:
     name: Simulacion de despliegue
