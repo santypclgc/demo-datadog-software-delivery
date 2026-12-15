@@ -1,4 +1,3 @@
-
 name: CI Demo - Procesamiento de Pedidos
 
 on:
@@ -13,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       escenario:
-        description: "Seleccionar escenario de demostracion"
+        description: "Escenario de demostracion"
         required: true
         default: normal
         type: choice
@@ -54,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Descargar codigo
         uses: actions/checkout@v4
         with:
@@ -64,25 +64,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Mostrar configuracion
+      - name: Mostrar escenario seleccionado
         run: |
           echo "Escenario: $ESCENARIO"
-          echo "Datadog: $VERSION_DATADOG"
+          echo "Version Datadog: $VERSION_DATADOG"
 
       - name: Validar sintaxis
         run: |
-          python -m py_compile app.py
-          python -m py_compile clientes.py
-          python -m py_compile test_app.py
-          python -m py_compile test_clientes.py
-          python -m py_compile test_flaky_demo.py
+          python - <<'PY'
+          import pathlib
+          import py_compile
+
+          for archivo in pathlib.Path(".").rglob("*.py"):
+              if any(p.startswith(".") for p in archivo.parts):
+                  continue
+
+              print(f"Validando: {archivo}")
+              py_compile.compile(
+                  str(archivo),
+                  doraise=True
+              )
+
+          print("Validacion completada correctamente")
+          PY
 
   pruebas:
     name: Pruebas automatizadas
-    runs-on: ubuntu-latest
     needs: validacion
+    runs-on: ubuntu-latest
 
     steps:
+
       - name: Descargar codigo
         uses: actions/checkout@v4
         with:
@@ -95,13 +107,15 @@ jobs:
 
       - name: Instalar dependencias
         run: |
-          python -m pip install pytest==8.4.2
-          python -m pip install coverage==7.18.0
+          python -m pip install \
+            pytest==8.4.2 \
+            coverage==7.18.0
 
       - name: Instalar Datadog manualmente
         if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
         run: |
-          python -m pip install "ddtrace==$VERSION_DATADOG"
+          python -m pip install \
+            "ddtrace==$VERSION_DATADOG"
 
       - name: Introducir error controlado
         if: ${{ env.ESCENARIO == 'error' }}
@@ -119,22 +133,22 @@ jobs:
           DD_SITE: datadoghq.com
           DD_CIVISIBILITY_AGENTLESS_ENABLED: "true"
           DD_CIVISIBILITY_ITR_ENABLED: "true"
-          DD_TEST_DEBUG: "true"
-          DD_CIVISIBILITY_LOG_LEVEL: debug
 
         run: |
           echo "===== VERSIONES INSTALADAS ====="
+
           python -m pip show pytest ddtrace coverage
 
-          echo "===== VALIDACION GIT ====="
+          echo "===== VALIDACION DE METADATOS GIT ====="
 
           SHA_LOCAL=$(git rev-parse HEAD)
 
           echo "SHA local: $SHA_LOCAL"
           echo "SHA GitHub: $GITHUB_SHA"
+          echo "Rama: $GITHUB_REF_NAME"
 
           if [ "$SHA_LOCAL" != "$GITHUB_SHA" ]; then
-            echo "ERROR: SHA local diferente de GitHub"
+            echo "ERROR: Los SHA no coinciden"
             exit 1
           fi
 
@@ -142,297 +156,35 @@ jobs:
           export DD_GIT_BRANCH="$GITHUB_REF_NAME"
           export DD_GIT_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
 
-          echo "Rama Datadog: $DD_GIT_BRANCH"
-          echo "Repositorio Datadog: $DD_GIT_REPOSITORY_URL"
+          echo "===== HISTORIAL GIT ====="
 
-          umask 077
+          git rev-parse --is-shallow-repository
+          git log -5 --oneline
 
-          LOG=$(mktemp "$RUNNER_TEMP/dd-test-XXXXXX")
-          DIAG=$(mktemp "$RUNNER_TEMP/dd-diag-XXXXXX")
-          SCRIPT=$(mktemp "$RUNNER_TEMP/dd-script-XXXXXX.py")
+          echo "===== ARCHIVOS DE PRUEBAS ====="
 
-          export LOG DIAG
+          git ls-files '*test*.py'
 
-          trap 'rm -f "$LOG" "$DIAG" "$SCRIPT"' EXIT
+          echo "===== EJECUCION CON TEST IMPACT ANALYSIS ====="
 
-          cat > "$SCRIPT" <<'PY'
-          import os
-          import sys
-          import re
-          import json
-          import inspect
-          import hashlib
-          import atexit
-
-          sys.argv = ["pytest", "-v", "--ddtrace"]
-          sys.path.insert(0, os.getcwd())
-
-          import pytest
-
-          from ddtrace.testing.internal import session_manager
-
-          calls = 0
-          candidates_logged = False
-
-          def emit(event):
-              with open(
-                  os.environ["DIAG"],
-                  "a",
-                  encoding="utf-8"
-              ) as output:
-                  output.write(
-                      json.dumps(event, ensure_ascii=False)
-                      + "\n"
-                  )
-
-          def fingerprint(value):
-              return hashlib.sha256(
-                  repr(value).encode("utf-8")
-              ).hexdigest()[:16]
-
-          def describe(value, depth=0):
-
-              if depth > 5:
-                  return {"type": type(value).__name__}
-
-              if value is None:
-                  return None
-
-              if isinstance(value, str):
-
-                  if (
-                      len(value) <= 160
-                      and re.fullmatch(
-                          r"[A-Za-z0-9_./:\\\[\]-]*",
-                          value
-                      )
-                  ):
-                      return value
-
-                  return {
-                      "masked": True,
-                      "fingerprint": fingerprint(value)
-                  }
-
-              if isinstance(value, (int, bool)):
-                  return value
-
-              result = {
-                  "type": type(value).__name__,
-                  "fingerprint": fingerprint(value)
-              }
-
-              fields = (
-                  "module",
-                  "suite",
-                  "name",
-                  "path",
-                  "bundle",
-                  "module_name",
-                  "suite_name",
-                  "test_name",
-                  "parameters"
-              )
-
-              for field in fields:
-
-                  if not hasattr(value, field):
-                      continue
-
-                  attr = getattr(value, field)
-
-                  if callable(attr):
-                      continue
-
-                  if field == "parameters":
-
-                      result[field] = (
-                          None if attr is None
-                          else fingerprint(attr)
-                      )
-
-                  else:
-                      result[field] = describe(
-                          attr,
-                          depth + 1
-                      )
-
-              return result
-
-          def make_observer(original):
-
-              def observed(self, test_ref, *args, **kwargs):
-
-                  global calls
-                  global candidates_logged
-
-                  decision = original(
-                      self,
-                      test_ref,
-                      *args,
-                      **kwargs
-                  )
-
-                  calls += 1
-
-                  try:
-
-                      candidates = self.skippable_items
-
-                      if not candidates_logged:
-
-                          emit({
-                              "event": "DATADOG_CANDIDATES",
-                              "count": len(candidates)
-                          })
-
-                          for candidate in sorted(
-                              candidates,
-                              key=fingerprint
-                          )[:100]:
-
-                              emit({
-                                  "event": "CANDIDATE",
-                                  "identity": describe(candidate)
-                              })
-
-                          candidates_logged = True
-
-                      emit({
-                          "event": "LOCAL_TEST",
-                          "identity": describe(test_ref),
-                          "exact_match": test_ref in candidates,
-                          "suite_match": test_ref.suite in candidates,
-                          "decision": bool(decision)
-                      })
-
-                  except Exception as error:
-
-                      emit({
-                          "event": "DIAGNOSTIC_ERROR",
-                          "type": type(error).__name__
-                      })
-
-                  return decision
-
-              return observed
-
-          installed = False
-
-          for name, cls in inspect.getmembers(
-              session_manager,
-              inspect.isclass
-          ):
-
-              if cls.__module__ != session_manager.__name__:
-                  continue
-
-              if "is_skippable_test" not in cls.__dict__:
-                  continue
-
-              original = cls.is_skippable_test
-
-              cls.is_skippable_test = make_observer(original)
-
-              emit({
-                  "event": "OBSERVER_INSTALLED",
-                  "class": cls.__name__
-              })
-
-              installed = True
-
-          if not installed:
-              emit({"event": "OBSERVER_NOT_FOUND"})
-
-          @atexit.register
-          def final_report():
-              emit({
-                  "event": "OBSERVATION_SUMMARY",
-                  "calls": calls
-              })
-
-          result = pytest.main(["-v", "--ddtrace"])
-
-          raise SystemExit(result)
-          PY
-
-          echo "===== EJECUCION INSTRUMENTADA ====="
-
-          set +e
-
-          python "$SCRIPT" > "$LOG" 2>&1
-
-          RESULTADO=$?
-
-          set -e
-
-          echo "===== COMPARACION DE IDENTIDADES ====="
-
-          cat "$DIAG"
-
-          echo "===== RESULTADOS DE PYTEST ====="
-
-          python - <<'PY'
-          import os
-          import re
-
-          with open(os.environ["LOG"], errors="replace") as log:
-              for line in log:
-
-                  result = re.match(
-                      r"^(test_[\w./:\[\]-]+)\s+"
-                      r"(PASSED|FAILED|SKIPPED|ERROR|RERUN)\b",
-                      line
-                  )
-
-                  if result:
-                      print(
-                          result.group(1),
-                          result.group(2)
-                      )
-
-                  summary = re.search(
-                      r"=+\s+((?:\d+\s+"
-                      r"(?:passed|failed|skipped|error|errors|warnings)"
-                      r"(?:,\s*)?)+\s+in\s+[\d.]+s)\s+=+",
-                      line
-                  )
-
-                  if summary:
-                      print("RESUMEN:", summary.group(1))
-
-                  metric = re.search(
-                      r"itr_skippable_tests.response_tests"
-                      r"['\"]?\s*[,=:]?\s*(\d+)",
-                      line
-                  )
-
-                  if metric:
-                      print(
-                          "Candidatas Datadog:",
-                          metric.group(1)
-                      )
-          PY
-
-          echo "===== RESULTADO FINAL ====="
-          echo "Codigo de salida de pytest: $RESULTADO"
-
-          exit "$RESULTADO"
+          python -m pytest -v -rs --ddtrace
 
       - name: Ejecutar pruebas sin Datadog
         if: ${{ !(github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests) }}
+
         run: |
-          pytest -v
+          python -m pytest -v -rs
 
   despliegue:
     name: Simulacion de despliegue
-    runs-on: ubuntu-latest
     needs: pruebas
+    runs-on: ubuntu-latest
 
     steps:
+
       - name: Simular despliegue
         run: |
-          echo "Iniciando despliegue"
+          echo "Iniciando simulacion de despliegue"
 
           if [ "$ESCENARIO" = "lento" ]; then
             sleep 60
@@ -440,4 +192,4 @@ jobs:
             sleep 10
           fi
 
-          echo "Despliegue finalizado correctamente"
+          echo "Despliegue simulado correctamente"
