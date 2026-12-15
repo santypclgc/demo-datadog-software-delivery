@@ -18,6 +18,7 @@ on:
           - normal
           - error
           - lento
+          - intermitente
 
       datadog_tests:
         description: 'Enviar pruebas individuales a Datadog'
