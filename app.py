@@ -3,7 +3,7 @@ def calcular_total(cantidad, precio_unitario):
         raise ValueError("La cantidad solicitada debe ser mayor a cero")
 
     if precio_unitario < 0:
-        raise ValueError("El precio no puede ser negativo")
+        raise ValueError("El precio unitario no puede ser negativo")
 
     return round(cantidad * precio_unitario, 2)
 
