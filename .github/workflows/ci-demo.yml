@@ -79,7 +79,7 @@ jobs:
           python -m pip install "pytest>=7.2,<9" coverage
 
       - name: Configurar Datadog Test Optimization
-        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.datadog_tests }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/demo-test-impact') && inputs.datadog_tests }}
         uses: datadog/test-visibility-github-action@v2
         with:
           languages: python
