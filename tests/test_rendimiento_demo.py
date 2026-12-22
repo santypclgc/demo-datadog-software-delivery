@@ -8,7 +8,7 @@ def procesar_factura():
     escenario = os.getenv("ESCENARIO", "normal")
 
     if escenario == "lento":
-        time.sleep(5)
+        time.sleep(20)
     else:
         time.sleep(0.2)
 
